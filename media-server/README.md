@@ -17,9 +17,9 @@ no second process to keep alive, no signing key to generate and no port to choos
 for each boot and never leaves the process, and the port is the first free one from 30567. The
 console says which port it took.
 
-**On its own (the scalable one).** Set `Media.SelfHost = false` and run `node index.js` here, on this
-box or another one, then point `sd_phone_relay_url` and `sd_phone_relay_key` at it. This is the right
-shape once the relay is carrying enough traffic to want its own CPU.
+**On its own (the scalable one).** Set `Media.SelfHost = false` and run the [Rust relay](#standalone-rust-build)
+or `node index.js` here, on this box or another one. Point `sd_phone_relay_url` and
+`sd_phone_relay_key` at it. This gives the relay its own process and lets you run it on a separate host.
 
 Either way you still need TLS in front of it for real players. See TLS below: this is the one part
 nothing can do for you.
@@ -35,12 +35,29 @@ nothing can do for you.
   unreachable, and there is no user visible error when it is off.
 * **It is not a place for permissions, storage or business logic.** It moves bytes between sockets.
 
+## Standalone Rust build
+
+From the `media-server` directory, build the executable and set `SD_PHONE_RELAY_KEY` as shown in
+[Quick start](#quick-start). Then run the executable with the same environment variables listed below.
+
+```bash
+cargo build --release --locked --manifest-path rust/Cargo.toml
+./rust/target/release/sd-phone-relay
+```
+
+On Windows, set `$env:SD_PHONE_RELAY_KEY` in PowerShell and run
+`./rust/target/release/sd-phone-relay.exe`. The built executable runs without Node.js or a Rust
+toolchain on the relay host. It serves the same SDMR/1 WebSocket protocol, health and signed
+control endpoints, and can terminate TLS or sit behind your existing reverse proxy.
+
+Run the shared protocol self-test with `node selftest.js rust/target/release/sd-phone-relay`
+(add `.exe` on Windows). Run the Rust queue tests with `cargo test --locked --manifest-path rust/Cargo.toml`.
+
 ## Requirements
 
-* Node.js 16.9 or newer to run standalone. Nothing to install to run it inside FXServer, whose own
-  runtime is what executes it there.
-* No dependencies. There is no `npm install` step; the `node_modules` folder is never created.
-* CommonJS, not ESM, because FXServer's V8 has no ESM loader and this has to load in both.
+* The standalone JavaScript relay requires Node.js 16.9 or newer and has no npm dependencies.
+* The in-resource relay runs using FXServer's bundled JavaScript runtime.
+* Building the Rust relay requires Cargo and a platform C toolchain for the TLS dependency.
 * One TCP port reachable from your players, and a hostname with a real TLS certificate.
 
 ## Quick start
@@ -305,6 +322,7 @@ disk. The relay stores nothing: there is no database, no recording and no persis
 ```
 index.js        entry point, reads the environment and starts listening
 selftest.js     end to end self test
+rust/           standalone Rust relay and its Cargo manifest
 src/relay.js    HTTP listener, websocket upgrade, control endpoint
 src/session.js  one connected phone: hello, publish, join, leave, backpressure
 src/stream.js   one stream: prime cache, GOP eviction, viewer fan out

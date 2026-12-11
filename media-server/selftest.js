@@ -5,11 +5,12 @@
     // are easy to get wrong: prime replay, GOP eviction, the generation fence, token replay defence,
     // oversized frames and the publisher-gone path.
     //
-    // Run: node selftest.js        Exit code 0 means every check passed.
+    // Run: node selftest.js [path-to-rust-relay]
 
     const assert = require('node:assert/strict');
     const crypto = require('node:crypto');
     const http = require('node:http');
+    const { spawn } = require('node:child_process');
 
     const { loadConfig } = require('./src/config.js');
     const { createLogger } = require('./src/log.js');
@@ -244,8 +245,47 @@
     assert.equal(config.errors.length, 0, config.errors.join('; '));
 
     const log = createLogger(config.logLevel);
-    const relay = createRelay(config, log);
-    await relay.listen();
+    const relayBinary = process.argv[2];
+    let relay;
+    let child;
+    if (relayBinary) {
+        child = spawn(relayBinary, [], {
+            stdio: ['ignore', 'inherit', 'inherit'],
+            env: {
+                ...process.env,
+                SD_PHONE_RELAY_KEY: KEY_HEX,
+                SD_PHONE_RELAY_HOST: '127.0.0.1',
+                SD_PHONE_RELAY_PORT: String(PORT),
+                SD_PHONE_RELAY_ORIGIN: ORIGIN,
+                SD_PHONE_RELAY_TLS_CERT: '',
+                SD_PHONE_RELAY_TLS_KEY: '',
+                SD_PHONE_RELAY_MAX_SOCKETS: '512',
+                SD_PHONE_RELAY_TRUST_PROXY: '0',
+                SD_PHONE_RELAY_LOG: process.env.SELFTEST_LOG ?? 'error',
+            },
+        });
+        process.on('exit', () => child.kill());
+        let spawnError;
+        child.on('error', (err) => { spawnError = err; });
+        const deadline = Date.now() + 5000;
+        while (true) {
+            if (spawnError) throw spawnError;
+            if (child.exitCode !== null || Date.now() >= deadline) {
+                throw new Error('Rust relay failed to start');
+            }
+            const ready = await new Promise((resolve) => {
+                http.get({ host: '127.0.0.1', port: PORT, path: '/health', agent: false }, (res) => {
+                    res.resume();
+                    resolve(res.statusCode === 200);
+                }).on('error', () => resolve(false));
+            });
+            if (ready) break;
+            await idle(50);
+        }
+    } else {
+        relay = createRelay(config, log);
+        await relay.listen();
+    }
 
     const INIT_BYTES = Buffer.from('INIT-SEGMENT-BYTES-0123456789', 'utf8');
     const keyBytes = (n) => Buffer.alloc(400, 0x40 + n);
@@ -258,7 +298,7 @@
 
     // The backpressure rules are exercised directly against a stream, because a slow socket cannot be
     // produced on loopback reliably enough to assert on.
-    await check('backpressure drops deltas first and catches a viewer up at the next keyframe', async () => {
+    if (!relayBinary) await check('backpressure drops deltas first and catches a viewer up at the next keyframe', async () => {
         const stream = new Stream({ log, removeStream() {} }, 'mdt:cam:BACKPRESS');
         stream.gen = 3;
         const record = (kind, seq, size) => ({
@@ -701,6 +741,15 @@
         assert.equal(await client.waitClosed(), 4413);
     });
 
+    await check('a control message over 8 KiB closes the socket 4400', async () => {
+        const client = await TestClient.connect();
+        await client.hello();
+        client.json({ t: 'ping', ts: 'x'.repeat(8192) });
+        const error = await client.waitText((m) => m.t === 'error' && m.code === 'bad_message', 'control_too_large');
+        assert.equal(error.fatal, true);
+        assert.equal(await client.waitClosed(), 4400);
+    });
+
     await check('a media frame with a bad magic byte closes the socket 4400', async () => {
         const client = await TestClient.connect();
         await client.hello();
@@ -862,7 +911,8 @@
 
     publisher?.destroy();
     viewer?.destroy();
-    await relay.close();
+    if (relay) await relay.close();
+    if (child) child.kill();
 
     process.stdout.write(`\nsd-phone media relay self test\n${results.join('\n')}\n`);
     process.stdout.write(failures === 0
